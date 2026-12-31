@@ -28,11 +28,25 @@ tar -C "$work" --owner=0 --group=0 -cJf "$out/vlc-$short.tar.xz" "vlc-$short"
 ml=$work/vlc/contrib/src/medialibrary
 mlver=$(sed -n 's/^MEDIALIBRARY_VERSION *:= *//p' "$ml/rules.mak")
 mlfile=medialibrary-$mlver.tar.bz2
-if [[ ${SKIP_MEDIALIBRARY:-0} != 1 ]]; then
-    curl -fsSL --retry 3 -o "$out/$mlfile" \
-        "https://downloads.videolan.org/pub/contrib/medialibrary/$mlfile"
-    (cd "$out" && sha512sum -c "$ml/SHA512SUMS")
-fi
+# Same two places VLC's own build tries: its mirror, which often lacks the
+# newest version, then the project's release archive. The checksum decides.
+fetch_medialibrary() {
+    local url
+    for url in \
+        "${ML_MIRROR:-https://downloads.videolan.org/pub/contrib/medialibrary}/$mlfile" \
+        "${ML_ARCHIVE:-https://code.videolan.org/videolan/medialibrary/-/archive}/$mlver/$mlfile"
+    do
+        echo "Trying $url"
+        if curl -fsSL --retry 3 -o "$out/$mlfile" "$url" &&
+           (cd "$out" && sha512sum -c "$ml/SHA512SUMS"); then
+            return 0
+        fi
+        rm -f "$out/$mlfile"
+    done
+    echo "Could not download media library $mlver from any source" >&2
+    return 1
+}
+[[ ${SKIP_MEDIALIBRARY:-0} == 1 ]] || fetch_medialibrary
 
 sed -e "s/@SHORT@/$short/g" -e "s/@STAMP@/$stamp/g" \
     -e "s/@RELEASE@/$release/g" -e "s/@MLVER@/$mlver/g" \
