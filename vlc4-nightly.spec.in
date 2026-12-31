@@ -1,0 +1,208 @@
+# Generated from vlc4-nightly.spec.in by scripts/make-sources.sh.
+# VLC 4 lives entirely in /opt/vlc4, so it never touches the distro's VLC 3
+# or the system libvlc that other apps link against.
+
+%bcond_without qt
+%bcond_without medialibrary
+
+%global vlcprefix /opt/vlc4
+%global vlclib    %{vlcprefix}/lib64
+
+# Everything under /opt/vlc4 is private: do not advertise or require it
+%global __provides_exclude_from ^%{vlcprefix}/.*$
+%global __requires_exclude ^(libvlc|libmedialibrary).*\\.so.*$
+
+%global _lto_cflags %{nil}
+%global debug_package %{nil}
+%global _build_id_links none
+
+Name:           vlc4-nightly
+Version:        4.0.0~git@STAMP@.g@SHORT@
+Release:        @RELEASE@%{?dist}
+Summary:        VLC media player 4.0 development snapshot (unofficial)
+License:        GPL-2.0-or-later AND LGPL-2.1-or-later
+URL:            https://www.videolan.org/vlc/
+Source0:        vlc-@SHORT@.tar.xz
+%if %{with medialibrary}
+Source1:        medialibrary-@MLVER@.tar.bz2
+%endif
+ExclusiveArch:  x86_64
+
+# Only the must-haves are listed here. Extra codecs and protocols come from
+# optional-deps.txt, which VLC's configure picks up when present.
+BuildRequires:  autoconf automake libtool gettext flex bison
+BuildRequires:  gcc gcc-c++ make python3 desktop-file-utils
+BuildRequires:  /usr/bin/autopoint
+BuildRequires:  /usr/bin/luac
+BuildRequires:  pkgconfig(lua)
+BuildRequires:  pkgconfig(dbus-1)
+BuildRequires:  pkgconfig(libavcodec)
+BuildRequires:  pkgconfig(libavformat)
+BuildRequires:  pkgconfig(libavutil)
+BuildRequires:  pkgconfig(libswscale)
+BuildRequires:  pkgconfig(libswresample)
+BuildRequires:  pkgconfig(alsa)
+BuildRequires:  pkgconfig(libpulse)
+BuildRequires:  pkgconfig(freetype2)
+BuildRequires:  pkgconfig(fontconfig)
+BuildRequires:  pkgconfig(fribidi)
+BuildRequires:  pkgconfig(harfbuzz)
+BuildRequires:  pkgconfig(gl)
+BuildRequires:  pkgconfig(egl)
+BuildRequires:  pkgconfig(xcb)
+BuildRequires:  pkgconfig(xcb-composite)
+BuildRequires:  pkgconfig(xcb-randr)
+BuildRequires:  pkgconfig(xcb-render)
+BuildRequires:  pkgconfig(xcb-shm)
+BuildRequires:  pkgconfig(xcb-xkb)
+BuildRequires:  pkgconfig(xproto)
+BuildRequires:  pkgconfig(x11)
+BuildRequires:  pkgconfig(libplacebo)
+BuildRequires:  pkgconfig(gnutls)
+BuildRequires:  pkgconfig(libgcrypt)
+BuildRequires:  pkgconfig(libxml-2.0)
+%if %{with qt}
+BuildRequires:  pkgconfig(wayland-client)
+BuildRequires:  pkgconfig(wayland-cursor)
+BuildRequires:  pkgconfig(wayland-egl)
+BuildRequires:  pkgconfig(wayland-scanner)
+BuildRequires:  pkgconfig(wayland-protocols)
+BuildRequires:  pkgconfig(xkbcommon)
+BuildRequires:  cmake(Qt6Core)
+BuildRequires:  cmake(Qt6Widgets)
+BuildRequires:  cmake(Qt6Svg)
+BuildRequires:  cmake(Qt6Quick)
+BuildRequires:  cmake(Qt6QuickControls2)
+BuildRequires:  cmake(Qt6ShaderTools)
+%endif
+%if %{with medialibrary}
+BuildRequires:  meson ninja-build
+BuildRequires:  pkgconfig(sqlite3)
+BuildRequires:  pkgconfig(libutf8proc)
+%endif
+
+Requires:       hicolor-icon-theme
+%if %{with qt}
+# QML modules are loaded at run time, so rpm cannot detect them
+Requires:       qt6-qtdeclarative%{?_isa}
+Requires:       qt6-qtsvg%{?_isa}
+Requires:       qt6-qtwayland%{?_isa}
+%endif
+
+%description
+Unofficial nightly build of VLC 4.0 from the VideoLAN development branch.
+It installs into %{vlcprefix}, starts with the "vlc4" command, and keeps its
+settings in ~/.config/vlc4, so it can sit next to the stable VLC 3 package.
+
+This is pre-release software and is not supported by VideoLAN.
+
+%prep
+%setup -q -n vlc-@SHORT@ %{?with_medialibrary:-a 1}
+
+# Keep settings, library database and cache apart from VLC 3.
+# Each edit is checked, so an upstream change fails the build instead of
+# silently sharing files with VLC 3.
+sed -i 's|"%%s/vlc"|"%%s/vlc4"|; s|"%%s/%%s/vlc"|"%%s/%%s/vlc4"|' src/posix/dirs.c
+test "$(grep -c '/vlc4"' src/posix/dirs.c)" -eq 2
+sed -i 's|"vlc", "vlc-qt-interface"|"vlc4", "vlc-qt-interface"|' \
+    modules/gui/qt/qt.cpp modules/gui/qt/dialogs/sout/profile_selector.cpp
+grep -q '"vlc4", "vlc-qt-interface"' modules/gui/qt/qt.cpp
+# Match our own .desktop file, so docks show the right launcher
+sed -i 's|setDesktopFileName( PACKAGE )|setDesktopFileName( "vlc4" )|' modules/gui/qt/qt.cpp
+grep -q 'setDesktopFileName( "vlc4" )' modules/gui/qt/qt.cpp
+
+%build
+%{?set_build_flags}
+export LDFLAGS="$LDFLAGS -Wl,-rpath,%{vlclib}"
+
+%if %{with medialibrary}
+stage="$PWD/ml-stage"
+meson setup ml-build medialibrary-@MLVER@ \
+    --prefix %{vlcprefix} --libdir lib64 --buildtype plain \
+    --default-library shared -Dlibvlc=disabled
+meson compile -C ml-build
+DESTDIR="$stage" meson install -C ml-build
+# Point the staged .pc file at the staging folder for the VLC build only
+sed -i "s|^prefix=.*|prefix=$stage%{vlcprefix}|" "$stage%{vlclib}/pkgconfig/medialibrary.pc"
+export PKG_CONFIG_PATH="$stage%{vlclib}/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export LD_LIBRARY_PATH="$stage%{vlclib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+pkg-config --exists --print-errors medialibrary
+%endif
+
+./bootstrap
+./configure \
+    --prefix=%{vlcprefix} \
+    --libdir=%{vlclib} \
+    --libexecdir=%{vlcprefix}/libexec \
+    --disable-static \
+    --disable-debug \
+    --disable-dependency-tracking \
+    --disable-rust \
+    --disable-skins2 \
+    --disable-opencv \
+    --disable-update-check \
+    --enable-avcodec --enable-avformat --enable-swscale \
+    --enable-pulse --enable-alsa \
+    --enable-libplacebo \
+%if %{with medialibrary}
+    --enable-medialibrary \
+%endif
+%if %{with qt}
+    --enable-qt --enable-wayland
+%else
+    --disable-qt --disable-wayland
+%endif
+%make_build
+
+%install
+# /opt/vlc4/lib64 is a deliberate private rpath
+export QA_RPATHS=$(( 0x0001 | 0x0002 ))
+
+%if %{with medialibrary}
+DESTDIR=%{buildroot} meson install -C ml-build --no-rebuild
+export LD_LIBRARY_PATH="%{buildroot}%{vlclib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+%endif
+%make_install
+
+# Runtime package only
+find %{buildroot}%{vlcprefix} \( -name '*.la' -o -name '*.a' \) -delete
+rm -rf %{buildroot}%{vlcprefix}/include %{buildroot}%{vlclib}/pkgconfig
+# The plugin cache stores file sizes and dates, so it is made at install time
+rm -f %{buildroot}%{vlclib}/vlc/plugins/plugins.dat
+touch %{buildroot}%{vlclib}/vlc/plugins/plugins.dat
+
+mkdir -p %{buildroot}%{_bindir}
+cat > %{buildroot}%{_bindir}/vlc4 <<'EOF'
+#!/bin/sh
+exec %{vlcprefix}/bin/vlc "$@"
+EOF
+chmod 0755 %{buildroot}%{_bindir}/vlc4
+
+# Menu entry and icons under our own names
+mkdir -p %{buildroot}%{_datadir}/applications
+sed -e '/^Name\[/d' \
+    -e 's|^Name=.*|Name=VLC 4 (nightly)|' \
+    -e 's|^Exec=[^ ]*|Exec=%{_bindir}/vlc4|' \
+    -e 's|^TryExec=.*|TryExec=%{_bindir}/vlc4|' \
+    -e 's|^Icon=.*|Icon=vlc4|' \
+    %{buildroot}%{vlcprefix}/share/applications/vlc.desktop \
+    > %{buildroot}%{_datadir}/applications/vlc4.desktop
+desktop-file-validate %{buildroot}%{_datadir}/applications/vlc4.desktop
+for size in 16 32 48 128 256; do
+    icon=share/icons/${size}x${size}/vlc.png
+    test -f "$icon" || continue
+    install -Dm0644 "$icon" \
+        %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/vlc4.png
+done
+
+%posttrans
+%{vlcprefix}/libexec/vlc/vlc-cache-gen %{vlclib}/vlc/plugins >/dev/null 2>&1 || :
+
+%files
+%license COPYING COPYING.LIB
+%doc NEWS README.md
+%{_bindir}/vlc4
+%{_datadir}/applications/vlc4.desktop
+%{_datadir}/icons/hicolor/*/apps/vlc4.png
+%{vlcprefix}
+%ghost %{vlclib}/vlc/plugins/plugins.dat

@@ -1,0 +1,6 @@
+sources/
+out/
+site/
+rpmbuild/
+*.rpm
+*.asc

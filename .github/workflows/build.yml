@@ -1,0 +1,143 @@
+name: Build and publish
+
+on:
+  schedule:
+    - cron: "17 9 * * *"   # daily, 09:17 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if this VLC commit is already published
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - "*.spec.in"
+      - optional-deps.txt
+      - "scripts/make-sources.sh"
+      - "scripts/smoke-test.sh"
+      - "scripts/publish.sh"
+      - ".github/workflows/build.yml"
+
+# Never let two runs publish over each other
+concurrency:
+  group: build-and-publish
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FEDORA: "44"   # must match the Fedora release your Nobara is based on
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.head.outputs.commit }}
+      build: ${{ steps.head.outputs.build }}
+      fedora: ${{ env.FEDORA }}
+    steps:
+      - id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORCE: ${{ github.event_name == 'push' || inputs.force }}
+        run: |
+          commit=$(git ls-remote https://github.com/videolan/vlc.git refs/heads/master | cut -f1)
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "Could not read the VLC commit"; exit 1; }
+          build=true
+          published=$(gh release list --limit 50 --json tagName --jq '.[].tagName')
+          if [[ $FORCE != true ]] && grep -q "^f$FEDORA-.*g${commit:0:10}" <<< "$published"; then
+            build=false
+            echo "VLC ${commit:0:10} is already published, nothing to do" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    container: registry.fedoraproject.org/fedora:${{ needs.check.outputs.fedora }}
+    steps:
+      - name: Install build tools
+        run: |
+          dnf -y upgrade --refresh
+          dnf -y install git-core curl tar xz bzip2 findutils diffutils \
+            util-linux rpm-build dnf5-plugins python3
+
+      - uses: actions/checkout@v7
+
+      - name: Fetch sources
+        env:
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: scripts/make-sources.sh "$COMMIT" "$GITHUB_RUN_NUMBER" "$PWD/sources"
+
+      - name: Install build dependencies
+        run: |
+          dnf -y builddep sources/vlc4-nightly.spec
+          mapfile -t extras < <(sed 's/#.*//; s/[[:space:]]*$//; /^$/d' optional-deps.txt)
+          dnf -y install --skip-unavailable --skip-broken "${extras[@]}"
+
+      - name: Build
+        run: |
+          rpmbuild -ba --define "_topdir $PWD/rpmbuild" --define "_sourcedir $PWD/sources" \
+            sources/vlc4-nightly.spec
+          mkdir out
+          cp rpmbuild/RPMS/x86_64/*.rpm rpmbuild/SRPMS/*.rpm out/
+
+      - name: Install and test the package
+        run: |
+          dnf -y install ./out/*.x86_64.rpm
+          scripts/smoke-test.sh qt medialibrary avcodec pulse
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rpms
+          path: out/*.rpm
+          if-no-files-found: error
+          retention-days: 3
+
+  # Signing happens in its own job, so VLC's build code never sees the key
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:${{ needs.check.outputs.fedora }}
+    permissions:
+      contents: write   # releases
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - name: Install publishing tools
+        run: dnf -y install git-core gh gnupg2 rpm-sign createrepo_c tar
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: rpms
+          path: out
+
+      - name: Sign, release and assemble the dnf repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FEDORA: ${{ needs.check.outputs.fedora }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: scripts/publish.sh out site
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+      - id: pages
+        uses: actions/deploy-pages@v5
